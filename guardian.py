@@ -1,12 +1,12 @@
 """
-guardian.py - Part 1 WATCH (Week 14)
+guardian.py - Part 1 WATCH (Week 14) + Part 2 HEAL (Week 15)
 Memeriksa 7 perangkat secara paralel setiap poll_interval detik,
 membandingkan dengan desired_state.yaml, dan mencatat ke CSV.
-Part 2 (heal, verify, report) ditambahkan di Week 15.
 """
 import csv
 import os
 import re
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -17,6 +17,8 @@ from netmiko import ConnectHandler
 PLAYBOOK = "deploy_golden.yaml"
 INVENTORY_FILE = "inventory.yaml"
 POLICY_FILE = "desired_state.yaml"
+ANSIBLE_TIMEOUT = 300
+MAX_WORKERS = None
 CSV_COLUMNS = ["timestamp", "cycle", "device", "code", "item",
                "expected", "actual", "status", "action"]
 
@@ -152,7 +154,7 @@ def poll_device(dev, policy):
 
 
 def poll_all(devices, policy):
-    with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS or len(devices)) as pool:
         return list(pool.map(lambda d: poll_device(d, policy), devices))
 
 
@@ -162,7 +164,9 @@ def init_csv(path):
             csv.writer(f).writerow(CSV_COLUMNS)
 
 
-def write_rows(path, cycle, results):
+def write_rows(path, cycle, results, actions=None):
+    """Tulis satu baris CSV per check. actions: {(device, code): action}, default NONE."""
+    actions = actions or {}
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with open(path, "a", newline="") as f:
         w = csv.writer(f)
@@ -172,8 +176,9 @@ def write_rows(path, cycle, results):
                             "reachable", r["error"], "UNREACHABLE", "NONE"])
                 continue
             for c in r["checks"]:
+                act = actions.get((r["device"], c["code"]), "NONE")
                 w.writerow([ts, cycle, r["device"], c["code"], c["item"],
-                            c["expected"], c["actual"], c["status"], "NONE"])
+                            c["expected"], c["actual"], c["status"], act])
 
 
 def print_results(results):
@@ -189,28 +194,179 @@ def print_results(results):
                       f"expected {c['expected']}, actual {c['actual']}")
 
 
+def run_ansible(hosts, timeout=None):
+    """Jalankan PLAYBOOK hanya untuk hosts (--limit) dengan timeout.
+    Return exit status, baris PLAY RECAP, dan pesan error. TIDAK PERNAH raise."""
+    timeout = timeout or ANSIBLE_TIMEOUT
+    cmd = ["ansible-playbook", PLAYBOOK, "-i", INVENTORY_FILE,
+           "--limit", ",".join(hosts)]
+    env = {**os.environ, "ANSIBLE_NOCOLOR": "1", "ANSIBLE_FORCE_COLOR": "0"}
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return {"rc": None, "ok": False, "recap": [],
+                "error": f"ERROR! ansible-playbook timeout after {timeout}s"}
+    except FileNotFoundError:
+        return {"rc": None, "ok": False, "recap": [],
+                "error": "ERROR! ansible-playbook not found in PATH"}
+
+    lines = ((p.stdout or "") + "\n" + (p.stderr or "")).splitlines()
+    recap = []
+    for i, line in enumerate(lines):
+        if line.startswith("PLAY RECAP"):
+            recap = [l.strip() for l in lines[i + 1:] if l.strip()]
+            break
+    error = next((l.strip() for l in lines if "ERROR!" in l), "")
+    if not error and p.returncode != 0:
+        error = f"ansible-playbook exit status {p.returncode}"
+    return {"rc": p.returncode, "ok": p.returncode == 0,
+            "recap": recap, "error": error}
+
+
+def fmt(dt):
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def report_append(path, text):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(text)
+
+
+def init_report(path, xyz):
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        report_append(path, f"# Incident Report - {xyz}\n\n")
+
+
+def next_incident_id(path):
+    """Nomor incident berlanjut antar-run: nomor terbesar di report + 1."""
+    if not os.path.exists(path):
+        return 1
+    with open(path, encoding="utf-8") as f:
+        nums = [int(n) for n in re.findall(r"^## Incident #(\d+)", f.read(), re.M)]
+    return max(nums, default=0) + 1
+
+
+def drifted_items(results):
+    """List (device, check) yang DRIFT. Perangkat UNREACHABLE tidak ikut (tidak boleh di-heal)."""
+    return [(r["device"], c) for r in results if not r["error"]
+            for c in r["checks"] if c["status"] == "DRIFT"]
+
+
 def main():
+    """Loop WATCH -> HEAL -> VERIFY: incident dibuka saat drift, ditutup di cycle bersih."""
     policy = load_policy()
     devices = load_inventory()
     xyz = policy["npm_xyz"]
     interval = policy["guardian"]["poll_interval"]
+    max_attempts = int(policy["guardian"]["max_heal_attempts"])
     csv_path = f"monitoring_log_{xyz}.csv"
+    report_path = f"incident_report_{xyz}.md"
     init_csv(csv_path)
+    init_report(report_path, xyz)
     names = ", ".join(d["name"] for d in devices)
     print(f"[GUARDIAN-{xyz}] monitoring {names} every {interval}s")
+
+    incident = None
+    prev_drift = set()
     cycle = 0
     try:
         while True:
             cycle += 1
-            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            print(f"[{now}] === cycle {cycle} ===")
+            t_cycle = datetime.now()
+            print(f"[{fmt(t_cycle)}] === cycle {cycle} ===")
             t0 = time.time()
             results = poll_all(devices, policy)
             print_results(results)
             print(f"  polled {len(devices)} devices in {time.time() - t0:.1f}s")
-            write_rows(csv_path, cycle, results)
+
+            drifts = drifted_items(results)
+
+            drift_hosts = sorted({d for d, _ in drifts})
+            unreachable = [r["device"] for r in results if r["error"]]
+            heal_action = "NONE"
+
+            if drifts:
+
+                if incident is None:
+                    incident = {"id": next_incident_id(report_path),
+                                "detected": t_cycle, "attempts": 0,
+                                "escalated": False}
+                    rows = "".join(
+                        f"| {d} | {c['code']} | {c['item']} | {c['actual']} |\n"
+                        for d, c in drifts)
+                    report_append(
+                        report_path,
+                        f"## Incident #{incident['id']} - detected {fmt(t_cycle)}\n"
+                        "| Device | Code | Item | Actual |\n"
+                        "|---|---|---|---|\n" + rows + "\n")
+
+                if incident["attempts"] < max_attempts:
+
+                    incident["attempts"] += 1
+                    n = incident["attempts"]
+                    limit = ",".join(drift_hosts)
+                    print(f"  [AUTO-HEAL] attempt {n}/{max_attempts}: "
+                          f"{PLAYBOOK} --limit {limit}")
+                    res = run_ansible(drift_hosts)
+                    if res["recap"]:
+                        print("    PLAY RECAP ****")
+                        for l in res["recap"]:
+                            print(f"      {l}")
+                    if not res["ok"] and res["error"]:
+                        print(f"    {res['error']}")
+                    heal_action = "TRIGGER_ANSIBLE"
+                    rc = "timeout/not started" if res["rc"] is None else res["rc"]
+                    text = (f"### Remediation attempt {n}\n"
+                            f"{PLAYBOOK} --limit {limit} \u2192 exit {rc}\n")
+                    if not res["ok"] and res["error"]:
+                        text += f"{res['error']}\n"
+                    if res["recap"]:
+                        text += ("```\nPLAY RECAP\n"
+                                 + "\n".join(res["recap"]) + "\n```\n")
+                    report_append(report_path, text + "\n")
+                else:
+
+                    print("  [ESCALATE] auto-heal limit reached, "
+                          "waiting for a human")
+                    heal_action = "ESCALATE_HUMAN"
+                    if not incident["escalated"]:
+                        incident["escalated"] = True
+                        report_append(
+                            report_path,
+                            f"### Escalation ({fmt(datetime.now())})\n"
+                            f"Still drifting after {max_attempts} "
+                            f"remediation attempts.\n\n")
+
+            elif incident is not None and not unreachable:
+
+                ttr = int(round((t_cycle - incident["detected"]).total_seconds()))
+                print(f"  [RECOVERED] incident #{incident['id']} closed, "
+                      f"time to recover {ttr}s")
+                report_append(
+                    report_path,
+                    f"### Verified recovered ({t_cycle:%H:%M:%S})\n"
+                    f"Time to recover: {ttr} s after "
+                    f"{incident['attempts']} attempt(s).\n\n")
+                incident = None
+
+
+            actions = {(d, c["code"]): heal_action for d, c in drifts}
+            for r in results:
+                for c in r["checks"]:
+                    key = (r["device"], c["code"])
+                    if c["status"] == "COMPLIANT" and key in prev_drift:
+                        actions[key] = "VERIFIED_RECOVERED"
+            prev_drift = ({(d, c["code"]) for d, c in drifts}
+                          | {k for k in prev_drift if k[0] in unreachable})
+
+            write_rows(csv_path, cycle, results, actions)
             time.sleep(interval)
     except KeyboardInterrupt:
+        if incident is not None:
+            report_append(report_path,
+                          f"### Guardian stopped ({fmt(datetime.now())})\n"
+                          f"Incident #{incident['id']} still open.\n\n")
         print(f"\n[GUARDIAN-{xyz}] stopped after {cycle} cycle(s)")
 
 
